@@ -14,6 +14,7 @@ Keys are passed explicitly as a Keys dataclass — no global os.environ mutation
 
 import json
 import ipaddress
+import re
 import time
 import requests
 from urllib.parse import urlparse
@@ -29,7 +30,10 @@ from config import Keys
 # Configuration — change models here if you want cheaper or stronger runs.
 # ---------------------------------------------------------------------------
 PERPLEXITY_MODEL    = "sonar"                  # cheapest Perplexity model with clean citations
-OPENAI_SEARCH_MODEL = "gpt-4o-search-preview"  # ChatGPT with built-in web search + citations
+OPENAI_SEARCH_MODEL = "gpt-5-search-api"       # ChatGPT with web search + citations (gpt-4o-search-preview retired 2026-07-23)
+# Pinned to a "-latest" alias on purpose. Picking a model out of models.list()
+# drifted onto omni builds that reject search grounding.
+GEMINI_MODEL        = "gemini-flash-lite-latest"
 CLAUDE_MAX_TOKENS   = 2500
 REQUEST_TIMEOUT     = 45
 MAX_PAGE_BYTES      = 5 * 1024 * 1024          # refuse pages larger than 5 MB
@@ -140,7 +144,7 @@ def check_citation_chatgpt(
     query: str, target_domains: list[str], keys: Keys, n_samples: int = 1
 ) -> dict:
     """
-    Ask ChatGPT (gpt-4o-search-preview) the query and check whether any
+    Ask ChatGPT (gpt-5-search-api) the query and check whether any
     target domain appears in the answer's url_citation annotations.
     n_samples > 1 returns a confidence band.
     Returns: {cited, matched_url, all_citations, answer, error, cited_count, sample_count}
@@ -158,7 +162,7 @@ def _chatgpt_once(query: str, target_domains: list[str], keys: Keys) -> dict:
     if not keys.openai:
         return _citation_error("OpenAI API key is not set.")
 
-    client = OpenAI(api_key=keys.openai)
+    client = OpenAI(api_key=keys.openai, timeout=45.0)
 
     try:
         response = _with_retry(lambda: client.chat.completions.create(
@@ -201,40 +205,6 @@ def _chatgpt_once(query: str, target_domains: list[str], keys: Keys) -> dict:
 
     except Exception as e:
         return _citation_error(f"ChatGPT response parsing failed: {e}")
-
-
-# Module-level cache so model resolution runs once per process, not per query.
-_gemini_model_cache: str | None = None
-
-
-def _resolve_gemini_model(client) -> str:
-    """
-    Query the Gemini models list and return the best available Flash model.
-    Prefers stable releases over previews. Cached after the first call so
-    subsequent queries in the same session never hit the list endpoint again.
-    Falls back to 'gemini-2.5-flash' if the list call fails.
-    """
-    global _gemini_model_cache
-    if _gemini_model_cache:
-        return _gemini_model_cache
-
-    try:
-        all_flash = [
-            m.name.removeprefix("models/")
-            for m in client.models.list()
-            if "gemini" in m.name and "flash" in m.name
-        ]
-        # Prefer stable builds; fall back to preview/exp if nothing else exists
-        stable = [m for m in all_flash if "preview" not in m and "exp" not in m]
-        candidates = sorted(stable or all_flash, reverse=True)
-        if candidates:
-            _gemini_model_cache = candidates[0]
-            return _gemini_model_cache
-    except Exception:
-        pass
-
-    _gemini_model_cache = "gemini-2.5-flash"
-    return _gemini_model_cache
 
 
 def check_citation_google(
@@ -288,9 +258,8 @@ def _google_once(query: str, target_domains: list[str], keys: Keys) -> dict:
 
     try:
         client     = google_genai.Client(api_key=keys.google)
-        model_name = _resolve_gemini_model(client)
         response   = _with_retry(lambda: client.models.generate_content(
-            model=model_name,
+            model=GEMINI_MODEL,
             contents=query,
             config=GenerateContentConfig(
                 tools=[Tool(google_search=GoogleSearch())],
@@ -357,7 +326,27 @@ def _google_once(query: str, target_domains: list[str], keys: Keys) -> dict:
         return _citation_error(f"Gemini response parsing failed: {e}")
 
 
+# Provider error text can echo part of an API key — scrub before it is stored or logged.
+_KEY_LIKE = re.compile(r"(?<=API key provided: )\S+|\b(?:sk|pplx)-[A-Za-z0-9_\-\*\.]{4,}|\bAIza[A-Za-z0-9_\-\*]{8,}")
+
+
+def friendly_error(msg: str | None) -> str:
+    """Short, user-safe reason for a failed check. Raw provider text is never shown in the UI."""
+    m = (msg or "").lower()
+    if "not set" in m or "no google api key" in m:
+        return "No API key is configured for this engine."
+    if "401" in m or "invalid_api_key" in m or "api key not valid" in m or "permission_denied" in m:
+        return "The API key was rejected. Replace it and re-run."
+    if "429" in m or "quota" in m or "resource_exhausted" in m:
+        return "Rate limit or quota reached. Check billing, or wait and re-run."
+    if "only supports" in m or "no longer available" in m or "model_not_found" in m or "404" in m:
+        return "The AI model is no longer available."
+    return "The request failed. See the app logs."
+
+
 def _citation_error(msg: str) -> dict:
+    msg = _KEY_LIKE.sub("[redacted]", msg)
+    print(f"[citation check failed] {msg}")
     return {
         "cited": None, "matched_url": None, "all_citations": [], "answer": "", "error": msg,
         "cited_count": 0, "sample_count": 1,
@@ -417,16 +406,28 @@ def cite_confidence_label(cited, cited_count=None, sample_count=1) -> str:
         return "Cited"
     if cited is False:
         return "Not cited"
-    return "No key"
+    return "Check failed"
 
 
 def cite_confidence_for(r: dict, engine: str) -> str:
     """Convenience wrapper: pull the right fields off a result dict for one engine."""
+    err = r.get(f"{engine}_error") or ""
+    if r.get(f"{engine}_cited") is None and ("not set" in err or "No Google API key" in err):
+        return "No key"
     return cite_confidence_label(
         r.get(f"{engine}_cited"),
         r.get(f"{engine}_cited_count"),
         r.get(f"{engine}_sample_count", 1),
     )
+
+
+def engine_tally(results: list[dict], engine: str) -> tuple[int, int]:
+    """
+    (cited, checked) for one engine. Failed checks are left out of `checked`
+    so an outage or a dead key never reads as "not cited".
+    """
+    checked = [r for r in results if r.get(f"{engine}_cited") is not None]
+    return sum(1 for r in checked if r[f"{engine}_cited"]), len(checked)
 
 
 # ---------------------------------------------------------------------------
@@ -524,7 +525,7 @@ def audit_page(
     if not keys.anthropic:
         return {"error": "Anthropic API key is not set."}
 
-    client      = Anthropic(api_key=keys.anthropic)
+    client      = Anthropic(api_key=keys.anthropic, timeout=45.0)
     user_prompt = prompts.build_audit_prompt(query, page_url, page_text, org_name, competitor_snippets)
 
     try:
@@ -580,11 +581,13 @@ def run_audit(
         "perplexity_citations":     [],
         "perplexity_cited_count":   None,
         "perplexity_sample_count":  1,
+        "perplexity_error":         None,
         "chatgpt_cited":            None,
         "chatgpt_matched_url":      None,
         "chatgpt_citations":        [],
         "chatgpt_cited_count":      None,
         "chatgpt_sample_count":     1,
+        "chatgpt_error":            None,
         "google_cited":             None,
         "google_matched_url":       None,
         "google_citations":         [],
@@ -621,9 +624,14 @@ def run_audit(
     result["google_cited_count"]      = google.get("cited_count", 1 if google.get("cited") else 0)
     result["google_sample_count"]     = google.get("sample_count", 1)
     result["google_error"]            = google["error"]
+    result["perplexity_error"]        = perplexity["error"]
+    result["chatgpt_error"]           = chatgpt["error"]
 
     if perplexity["error"] and chatgpt["error"]:
-        result["error"] = f"Perplexity: {perplexity['error']} | ChatGPT: {chatgpt['error']}"
+        result["error"] = (
+            f"Perplexity: {friendly_error(perplexity['error'])} | "
+            f"ChatGPT: {friendly_error(chatgpt['error'])}"
+        )
         return result
 
     if not page_url:
@@ -707,8 +715,9 @@ def synthesize_results(results: list[dict], org_name: str, keys: Keys) -> dict:
 
     summary_lines = []
     for r in results:
-        p = "✅" if r.get("perplexity_cited") else "❌"
-        g = "✅" if r.get("chatgpt_cited") else "❌"
+        marks = {True: "✅", False: "❌", None: "not checked"}
+        p = marks[r.get("perplexity_cited")]
+        g = marks[r.get("chatgpt_cited")]
         score = r.get("readiness_score", "—")
         verdict = r.get("verdict", "")
         gaps = "; ".join(r.get("gaps") or [])
@@ -745,7 +754,7 @@ Return ONLY valid JSON, no markdown, with exactly these keys:
 }}"""
 
     try:
-        client  = Anthropic(api_key=keys.anthropic)
+        client  = Anthropic(api_key=keys.anthropic, timeout=45.0)
         message = client.messages.create(
             model=CLAUDE_MODEL,
             max_tokens=800,

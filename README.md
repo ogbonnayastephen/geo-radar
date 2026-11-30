@@ -73,7 +73,7 @@ Performs a breadth-first crawl of an organization's website (up to 60 pages by d
 **`radar.py` — Citation engine and audit**
 The core module. For each query-page pair:
 - Calls the Perplexity Sonar API and inspects returned citation URLs
-- Calls OpenAI's `gpt-4o-search-preview` model and inspects returned citation URLs
+- Calls OpenAI's `gpt-5-search-api` model and inspects returned citation URLs
 - Calls Gemini (via `google-genai`) with Google Search Grounding and inspects grounding chunk URLs
 - Scrapes the matched page and up to two competitor pages currently receiving citations
 - Sends page content, competitor context, and query to Claude for a structured audit
@@ -93,7 +93,7 @@ Persists each audit run to a local SQLite database, enabling citation rate track
 Uses the official Perplexity Sonar API (`sonar-pro` model). The query is submitted exactly as a user would type it. The tool inspects the `citations` array in the API response and checks whether any returned URL belongs to the organization's domain. All competitor citation URLs are collected for comparative analysis.
 
 ### ChatGPT
-Uses OpenAI's `gpt-4o-search-preview` model, which performs live web retrieval before generating a response. The tool inspects the `url` field of each annotation in the response and checks for domain matches. This reflects what ChatGPT would cite if a real user asked the same question at the time of the audit.
+Uses OpenAI's `gpt-5-search-api` model, which performs live web retrieval before generating a response. The tool inspects the `url` field of each annotation in the response and checks for domain matches. This reflects what ChatGPT would cite if a real user asked the same question at the time of the audit.
 
 ### Google AI
 Uses the `google-genai` SDK with Search Grounding enabled (`Tool(google_search=GoogleSearch())`). Gemini performs a live Google Search and grounds its response in real results. The tool inspects `grounding_metadata.grounding_chunks` for cited URLs. The Gemini API with Search Grounding is the closest available proxy to Google AI Overviews, which do not expose a direct public API. The active model is resolved dynamically at runtime via `client.models.list()` — the highest-version stable Flash model is selected automatically, ensuring the tool never fails due to model deprecation.
@@ -152,7 +152,7 @@ The application opens in your browser at `http://localhost:8501`. Enter API keys
 | Service | Purpose | Where to obtain |
 |---------|---------|----------------|
 | Anthropic | Query clustering, page-to-query matching, audit, synthesis | console.anthropic.com |
-| OpenAI | ChatGPT citation check (`gpt-4o-search-preview`) | platform.openai.com/api-keys |
+| OpenAI | ChatGPT citation check (`gpt-5-search-api`) | platform.openai.com/api-keys |
 | Perplexity | Perplexity citation check (Sonar API) | perplexity.ai/settings/api |
 | Google AI Studio | Google AI citation check (Gemini + Search Grounding) | aistudio.google.com |
 
@@ -248,7 +248,7 @@ Google AI citation checks are billed to the user's Google AI Studio account sepa
 |-------|-----------|
 | Interface | Streamlit |
 | AI audit and synthesis | Anthropic SDK — `claude-sonnet-4-6` |
-| ChatGPT citation check | OpenAI SDK — `gpt-4o-search-preview` |
+| ChatGPT citation check | OpenAI SDK — `gpt-5-search-api` |
 | Perplexity citation check | Perplexity Sonar API — `sonar-pro` |
 | Google AI citation check | `google-genai` SDK — Gemini Flash with Search Grounding |
 | Web scraping | Requests, BeautifulSoup4 |

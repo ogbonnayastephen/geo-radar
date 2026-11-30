@@ -175,6 +175,7 @@ _BADGE_EMOJI = {
     "Uncertain":  "⚠️",
     "Not cited":  "❌",
     "No key":     "⚠️",
+    "Check failed": "⚠️",
 }
 
 
@@ -186,13 +187,6 @@ def _emoji_for(label: str) -> str:
 def citation_badge(r: dict, engine: str) -> str:
     label = radar.cite_confidence_for(r, engine)
     return f"{_emoji_for(label)} {label}".strip()
-
-
-def google_badge(r: dict) -> str:
-    if r.get("google_cited") in (True, False):
-        return citation_badge(r, "google")
-    err = r.get("google_error", "")
-    return "⚠️ Error" if (err and "No Google API key" not in err) else "⚑ No key"
 
 
 # ---------------------------------------------------------------------------
@@ -469,7 +463,7 @@ if not st.session_state.user:
         "Query":      r["query"],
         "Perplexity": citation_badge(r, "perplexity"),
         "ChatGPT":    citation_badge(r, "chatgpt"),
-        "Google AI":  google_badge(r),
+        "Google AI":  citation_badge(r, "google"),
         "Readiness":  r["readiness_score"],
         "Verdict":    r["verdict"],
     } for r in _demo]), use_container_width=True, hide_index=True)
@@ -866,16 +860,16 @@ def _show_recheck_panel(before: dict, after: dict) -> None:
     def _em(col, label, b, a):
         col.metric(label,
                    "✅" if a else ("❌" if a is False else "—"),
-                   delta="↑ improved" if (not b) and a else None,
-                   delta_color="normal" if (not b) and a else "off")
+                   delta="↑ improved" if b is False and a else None,
+                   delta_color="normal" if b is False and a else "off")
 
     _em(c2, "Perplexity", before.get("perplexity_cited"), after.get("perplexity_cited"))
     _em(c3, "ChatGPT",    before.get("chatgpt_cited"),    after.get("chatgpt_cited"))
     _em(c4, "Google AI",  before.get("google_cited"),     after.get("google_cited"))
 
     improved = any([
-        (not before.get("perplexity_cited")) and after.get("perplexity_cited"),
-        (not before.get("chatgpt_cited"))    and after.get("chatgpt_cited"),
+        (before.get("perplexity_cited") is False) and after.get("perplexity_cited"),
+        (before.get("chatgpt_cited") is False)    and after.get("chatgpt_cited"),
         (before.get("google_cited") is False) and after.get("google_cited"),
     ])
     if improved:
@@ -900,71 +894,59 @@ if st.session_state.audit_done and st.session_state.audit_results:
     st.divider()
     st.subheader("Results")
 
-    # Detect systemic engine failures (>50% of queries returned None for an engine)
+    # Detect systemic engine failures (an engine errored on >50% of queries)
     n_total = len(results)
     if n_total:
-        perp_fail = sum(1 for r in results if r.get("perplexity_cited") is None and not r.get("error"))
-        gpt_fail  = sum(1 for r in results if r.get("chatgpt_cited")    is None and not r.get("error"))
-        goog_fail = sum(
-            1 for r in results
-            if r.get("google_cited") is None
-            and r.get("google_error")
-            and "No Google API key" not in (r.get("google_error") or "")
-        )
         failed_engines = []
-        if perp_fail > n_total * 0.5:
-            failed_engines.append("Perplexity")
-        if gpt_fail > n_total * 0.5:
-            failed_engines.append("ChatGPT")
-        if goog_fail > n_total * 0.5:
-            failed_engines.append("Google AI")
+        for _engine, _name in (("perplexity", "Perplexity"), ("chatgpt", "ChatGPT"), ("google", "Google AI")):
+            _errs = [
+                r[f"{_engine}_error"] for r in results
+                if r.get(f"{_engine}_error") and "No Google API key" not in r[f"{_engine}_error"]
+            ]
+            if len(_errs) > n_total * 0.5:
+                failed_engines.append(f"**{_name}:** {radar.friendly_error(_errs[0])}")
         if failed_engines:
             st.warning(
-                f"**{', '.join(failed_engines)} returned errors on most queries** — "
-                "the engine(s) may be experiencing issues. Results shown are partial. "
-                "Wait a few minutes and re-run the audit to get complete data.",
+                "Some engine checks failed on most queries, so these results are partial. "
+                "A failed check does not mean you were not cited.\n\n" + "\n\n".join(failed_engines),
                 icon="⚠️",
             )
 
     valid      = [r for r in results if r.get("perplexity_cited") is not None or r.get("chatgpt_cited") is not None]
     total      = len(valid)
-    perp_cited = sum(1 for r in valid if r.get("perplexity_cited"))
-    gpt_cited  = sum(1 for r in valid if r.get("chatgpt_cited"))
-    goog_cited = sum(1 for r in valid if r.get("google_cited"))
-    all_cited  = sum(1 for r in valid if r.get("perplexity_cited") and r.get("chatgpt_cited") and r.get("google_cited"))
+    _all3      = [r for r in results
+                  if all(r.get(f"{e}_cited") is not None for e in ("perplexity", "chatgpt", "google"))]
+    all_cited  = sum(1 for r in _all3
+                     if r["perplexity_cited"] and r["chatgpt_cited"] and r["google_cited"])
+
+    def _tally_text(rows: list[dict], engine: str) -> str:
+        cited, checked = radar.engine_tally(rows, engine)
+        return f"{cited}/{checked}" if checked else "Check failed"
 
     m1, m2, m3, m4, m5 = st.columns(5)
     m1.metric("Queries checked",     total)
-    m2.metric("Cited on Perplexity", f"{perp_cited}/{total}")
-    m3.metric("Cited on ChatGPT",    f"{gpt_cited}/{total}")
-    m4.metric("Cited on Google AI",  f"{goog_cited}/{total}")
-    m5.metric("Cited on all 3",      f"{all_cited}/{total}")
+    m2.metric("Cited on Perplexity", _tally_text(results, "perplexity"))
+    m3.metric("Cited on ChatGPT",    _tally_text(results, "chatgpt"))
+    m4.metric("Cited on Google AI",  _tally_text(results, "google"))
+    m5.metric("Cited on all 3",      f"{all_cited}/{len(_all3)}" if _all3 else "—")
 
     # Buying-stage × engine citation matrix
     _STAGE_ORDER   = ["🔍 Awareness", "⚖️ Consideration", "🔬 Evaluation", "✅ Decision"]
-    _stage_buckets: dict[str, dict] = {}
+    _stage_buckets: dict[str, list] = {}
     for _r in results:
-        _s = (_r.get("stage") or "").strip() or None
-        if not _s:
-            continue
-        if _s not in _stage_buckets:
-            _stage_buckets[_s] = {"perp": 0, "gpt": 0, "goog": 0, "total": 0}
-        _stage_buckets[_s]["total"] += 1
-        if _r.get("perplexity_cited"): _stage_buckets[_s]["perp"] += 1
-        if _r.get("chatgpt_cited"):    _stage_buckets[_s]["gpt"]  += 1
-        if _r.get("google_cited"):     _stage_buckets[_s]["goog"] += 1
+        _s = (_r.get("stage") or "").strip()
+        if _s:
+            _stage_buckets.setdefault(_s, []).append(_r)
 
-    _matrix_rows = []
-    for _s in _STAGE_ORDER:
-        if _s in _stage_buckets:
-            _d = _stage_buckets[_s]
-            _t = _d["total"]
-            _matrix_rows.append({
-                "Stage":      _s,
-                "Perplexity": f"{_d['perp']}/{_t}",
-                "ChatGPT":    f"{_d['gpt']}/{_t}",
-                "Google AI":  f"{_d['goog']}/{_t}",
-            })
+    _matrix_rows = [
+        {
+            "Stage":      _s,
+            "Perplexity": _tally_text(_stage_buckets[_s], "perplexity"),
+            "ChatGPT":    _tally_text(_stage_buckets[_s], "chatgpt"),
+            "Google AI":  _tally_text(_stage_buckets[_s], "google"),
+        }
+        for _s in _STAGE_ORDER if _s in _stage_buckets
+    ]
     if _matrix_rows:
         st.markdown("**Coverage by buying stage**")
         st.dataframe(pd.DataFrame(_matrix_rows), use_container_width=True, hide_index=True)
@@ -974,7 +956,7 @@ if st.session_state.audit_done and st.session_state.audit_results:
         "Query":      r["query"],
         "Perplexity": citation_badge(r, "perplexity"),
         "ChatGPT":    citation_badge(r, "chatgpt"),
-        "Google AI":  google_badge(r),
+        "Google AI":  citation_badge(r, "google"),
         "Readiness":  r.get("readiness_score") if r.get("readiness_score") is not None else "—",
         "Verdict":    r.get("verdict") if not r.get("error") else f"⚠️ {r['error']}",
     } for r in results]), use_container_width=True, hide_index=True)
@@ -1019,7 +1001,7 @@ if st.session_state.audit_done and st.session_state.audit_results:
         )
         for i, r in enumerate(needs_fixes):
             score_part  = f"  ·  readiness {r['readiness_score']}/100" if r.get("readiness_score") else ""
-            google_part = (f"   Google AI {google_badge(r)}"
+            google_part = (f"   Google AI {citation_badge(r, "google")}"
                            if r.get("google_cited") is not None or r.get("google_error") else "")
             label = (
                 f"{r['query']}   |   "
@@ -1030,42 +1012,23 @@ if st.session_state.audit_done and st.session_state.audit_results:
             recheck_key = f"rc_{i}"
 
             with st.expander(label):
-                cp, cg, cgg = st.columns(3)
-                with cp:
-                    st.markdown("**Perplexity**")
-                    if r.get("perplexity_matched_url"):
-                        st.success(f"Cited: {r['perplexity_matched_url']}")
-                    elif r.get("perplexity_citations"):
-                        st.error("Not citing you. Currently citing:")
-                        for c in r["perplexity_citations"][:4]:
-                            st.write(f"- {c}")
-                    else:
-                        st.warning("No citations returned.")
-
-                with cg:
-                    st.markdown("**ChatGPT**")
-                    if r.get("chatgpt_matched_url"):
-                        st.success(f"Cited: {r['chatgpt_matched_url']}")
-                    elif r.get("chatgpt_citations"):
-                        st.error("Not citing you. Currently citing:")
-                        for c in r["chatgpt_citations"][:4]:
-                            st.write(f"- {c}")
-                    else:
-                        st.warning("No citations returned.")
-
-                with cgg:
-                    st.markdown("**Google AI**")
-                    if r.get("google_matched_url"):
-                        st.success(f"Cited: {r['google_matched_url']}")
-                    elif r.get("google_cited") is None:
-                        err = r.get("google_error", "")
-                        st.error(f"Error: {err}") if err else st.caption("Google key not configured.")
-                    elif r.get("google_citations"):
-                        st.error("Not citing you. Currently citing:")
-                        for c in r["google_citations"][:4]:
-                            st.write(f"- {c}")
-                    else:
-                        st.warning("No citations returned.")
+                for _col, _engine, _name in zip(
+                    st.columns(3),
+                    ("perplexity", "chatgpt", "google"),
+                    ("Perplexity", "ChatGPT", "Google AI"),
+                ):
+                    with _col:
+                        st.markdown(f"**{_name}**")
+                        if r.get(f"{_engine}_matched_url"):
+                            st.success(f"Cited: {r[f'{_engine}_matched_url']}")
+                        elif r.get(f"{_engine}_cited") is None:
+                            st.error(f"Check failed. {radar.friendly_error(r.get(f'{_engine}_error'))}")
+                        elif r.get(f"{_engine}_citations"):
+                            st.error("Not citing you. Currently citing:")
+                            for c in r[f"{_engine}_citations"][:4]:
+                                st.write(f"- {c}")
+                        else:
+                            st.warning("No citations returned.")
 
                 st.divider()
                 if r.get("gaps"):

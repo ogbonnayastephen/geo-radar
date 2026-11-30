@@ -108,7 +108,7 @@ def build_seeds(services: str, audience: str, location: str, keys: Keys, org_nam
     """
     if keys and keys.anthropic:
         try:
-            client = Anthropic(api_key=keys.anthropic)
+            client = Anthropic(api_key=keys.anthropic, timeout=45.0)
             context_parts = []
             if org_name:
                 context_parts.append(f"Business name: {org_name}")
@@ -256,7 +256,7 @@ def cluster_with_claude(
     if not keys.anthropic:
         return {"error": "Anthropic API key is not set."}
 
-    client = Anthropic(api_key=keys.anthropic)
+    client = Anthropic(api_key=keys.anthropic, timeout=45.0)
     prompt = build_discovery_prompt(raw_queries, org_name, services, audience, location, categories)
 
     try:

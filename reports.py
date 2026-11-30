@@ -10,7 +10,7 @@ from io import BytesIO
 from datetime import datetime
 from xml.sax.saxutils import escape as _esc
 
-from radar import cite_confidence_for
+from radar import cite_confidence_for, engine_tally
 
 
 INDIGO   = "#6366F1"
@@ -122,23 +122,23 @@ def generate_pdf(
     valid      = [r for r in results if r.get("perplexity_cited") is not None
                                      or r.get("chatgpt_cited") is not None]
     total      = len(valid)
-    perp_cited = sum(1 for r in valid if r.get("perplexity_cited"))
-    gpt_cited  = sum(1 for r in valid if r.get("chatgpt_cited"))
-    goog_cited = sum(1 for r in valid if r.get("google_cited"))
-    all_cited  = sum(1 for r in valid if (r.get("perplexity_cited") and
-                                           r.get("chatgpt_cited") and
-                                           r.get("google_cited")))
+    all3       = [r for r in results
+                  if all(r.get(f"{e}_cited") is not None for e in ("perplexity", "chatgpt", "google"))]
+    all_cited  = sum(1 for r in all3
+                     if r["perplexity_cited"] and r["chatgpt_cited"] and r["google_cited"])
 
-    def pct(n):
-        return f"{round(n / total * 100)}%" if total else "0%"
+    def tally(engine):
+        cited, checked = engine_tally(results, engine)
+        return f"{cited}/{checked} ({round(cited / checked * 100)}%)" if checked else "Check failed"
 
     metrics_data = [
         ["Metric", "Result"],
         ["Queries audited",         str(total)],
-        ["Cited on Perplexity",     f"{perp_cited}/{total} ({pct(perp_cited)})"],
-        ["Cited on ChatGPT",        f"{gpt_cited}/{total} ({pct(gpt_cited)})"],
-        ["Cited on Google AI",      f"{goog_cited}/{total} ({pct(goog_cited)})"],
-        ["Cited on all 3 engines",  f"{all_cited}/{total} ({pct(all_cited)})"],
+        ["Cited on Perplexity",     tally("perplexity")],
+        ["Cited on ChatGPT",        tally("chatgpt")],
+        ["Cited on Google AI",      tally("google")],
+        ["Cited on all 3 engines",
+         f"{all_cited}/{len(all3)} ({round(all_cited / len(all3) * 100)}%)" if all3 else "Not available"],
     ]
     metrics_tbl = Table(metrics_data, colWidths=[3.5 * inch, 3.5 * inch])
     metrics_tbl.setStyle(tbl_style())
