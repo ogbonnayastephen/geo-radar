@@ -31,9 +31,11 @@ from config import Keys
 # ---------------------------------------------------------------------------
 PERPLEXITY_MODEL    = "sonar"                  # cheapest Perplexity model with clean citations
 OPENAI_SEARCH_MODEL = "gpt-5-search-api"       # ChatGPT with web search + citations (gpt-4o-search-preview retired 2026-07-23)
-# Pinned to a "-latest" alias on purpose. Picking a model out of models.list()
-# drifted onto omni builds that reject search grounding.
-GEMINI_MODEL        = "gemini-flash-lite-latest"
+# Tried in order; the next is used only if Google says a model is unavailable to
+# this key. Explicit ID first: the "-latest" alias is swapped by Google and was
+# refused for a new key. Never pick from models.list(), which drifted onto omni
+# builds that reject search grounding.
+GEMINI_MODELS       = ("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-flash-lite-latest")
 CLAUDE_MAX_TOKENS   = 2500
 REQUEST_TIMEOUT     = 45
 MAX_PAGE_BYTES      = 5 * 1024 * 1024          # refuse pages larger than 5 MB
@@ -243,6 +245,24 @@ def _resolve_google_redirect(uri: str) -> str:
         return uri
 
 
+def _is_model_unavailable(msg: str) -> bool:
+    m = msg.lower()
+    return any(s in m for s in ("only supports", "no longer available", "model_not_found", "404"))
+
+
+def _generate_grounded(client, query: str, config):
+    """Call the first model in GEMINI_MODELS that this key can use."""
+    for model in GEMINI_MODELS:
+        try:
+            return _with_retry(lambda: client.models.generate_content(
+                model=model, contents=query, config=config,
+            ))
+        except Exception as e:
+            if model == GEMINI_MODELS[-1] or not _is_model_unavailable(str(e)):
+                raise
+            print(f"[google] {model} is unavailable, trying the next model: {_KEY_LIKE.sub('[redacted]', str(e))[:200]}")
+
+
 def _google_once(query: str, target_domains: list[str], keys: Keys) -> dict:
     """Single Gemini citation check call."""
     if not keys.google:
@@ -258,13 +278,9 @@ def _google_once(query: str, target_domains: list[str], keys: Keys) -> dict:
 
     try:
         client     = google_genai.Client(api_key=keys.google)
-        response   = _with_retry(lambda: client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=query,
-            config=GenerateContentConfig(
-                tools=[Tool(google_search=GoogleSearch())],
-                response_modalities=["TEXT"],
-            ),
+        response   = _generate_grounded(client, query, GenerateContentConfig(
+            tools=[Tool(google_search=GoogleSearch())],
+            response_modalities=["TEXT"],
         ))
     except Exception as e:
         return _citation_error(f"Gemini API error: {e}")
@@ -339,7 +355,7 @@ def friendly_error(msg: str | None) -> str:
         return "The API key was rejected. Replace it and re-run."
     if "429" in m or "quota" in m or "resource_exhausted" in m:
         return "Rate limit or quota reached. Check billing, or wait and re-run."
-    if "only supports" in m or "no longer available" in m or "model_not_found" in m or "404" in m:
+    if _is_model_unavailable(m):
         return "The AI model is no longer available."
     return "The request failed. See the app logs."
 
